@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Pull the published deployment branch for one PrivacyLink environment and
+# invoke the fixed root-side deploy helper with the pinned image digest.
+set -euo pipefail
+umask 022
+
+environment="${1:-}"
+
+case "$environment" in
+  staging|production) ;;
+  *) echo 'Environment must be staging or production.' >&2; exit 64 ;;
+esac
+
+branch="deploy-$environment"
+repo_url='https://github.com/janouwehand/privacylink.git'
+state_dir="/var/lib/privacylink-deploy/$environment"
+status_dir="/var/lib/privacylink-deploy/status/$environment/.well-known"
+status_file="$status_dir/privacylink-deployment.json"
+lock_file="/run/privacylink-deploy-$environment.lock"
+
+exec 9>"$lock_file"
+flock -n 9 || exit 0
+
+mkdir -p "$state_dir" "$status_dir"
+if [[ ! -d "$state_dir/repo.git" ]]; then
+  git init --quiet --bare "$state_dir/repo.git"
+  git -C "$state_dir/repo.git" remote add origin "$repo_url"
+fi
+
+set +e
+git -C "$state_dir/repo.git" fetch --quiet --depth=1 --force origin "$branch" 2>/dev/null
+fetch_status=$?
+set -e
+if [[ "$fetch_status" -ne 0 ]]; then
+  set +e
+  git ls-remote --exit-code --heads "$repo_url" "$branch" >/dev/null 2>&1
+  remote_status=$?
+  set -e
+  if [[ "$remote_status" -eq 2 ]]; then
+    logger -t privacylink-deploy-sync "Branch $branch does not exist yet; skipping"
+    exit 0
+  fi
+  echo "Failed to fetch $branch from $repo_url." >&2
+  exit 1
+fi
+
+commit=$(git -C "$state_dir/repo.git" rev-parse FETCH_HEAD)
+deployed=$(cat "$state_dir/deployed-commit" 2>/dev/null || true)
+if [[ "$commit" == "$deployed" ]]; then
+  exit 0
+fi
+
+image=$(git -C "$state_dir/repo.git" show FETCH_HEAD:image.txt 2>/dev/null | tr -d '\r\n')
+if [[ ! "$image" =~ ^ghcr\.io/janouwehand/privacylink@sha256:[a-f0-9]{64}$ ]]; then
+  echo "Deployment branch $branch contains an invalid image reference." >&2
+  exit 65
+fi
+
+/usr/local/sbin/privacylink-deploy "$environment" "$image"
+
+tmp_status=$(mktemp "$status_dir/.privacylink-deployment.json.XXXXXX")
+trap 'rm -f "$tmp_status"' EXIT
+printf '{"environment":"%s","image":"%s","commit":"%s"}\n' "$environment" "$image" "$commit" > "$tmp_status"
+chmod 0644 "$tmp_status"
+mv "$tmp_status" "$status_file"
+printf '%s\n' "$commit" > "$state_dir/deployed-commit"
+logger -t privacylink-deploy-sync "Deployed $environment: $image ($commit)"
